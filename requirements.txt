@@ -1,0 +1,15 @@
+beautifulsoup4==4.15.0
+certifi==2026.11.20
+charset-normalizer==3.5.3
+idna==3.22
+requests==2.34.2
+soupsieve==4.1.6
+tika==3.4.0
+docling>=2.0,<3.0
+unstructured>=0.16,<1.0
+chromadb>=0.5,<2.0
+llama-index-core>=0.12,<1.0
+llama-index-embeddings-huggingface>=0.5,<1.0
+llama-index-vector-stores-chroma>=0.4,<1.0
+typing_extensions==4.16.0
+urllib3==2.8.1
