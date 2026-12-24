@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from app.rag import RagSettings
-from app.rag.documents import build_document_payloads
+from app.rag.documents import build_document_payloads, document_key, source_key
 from app.rag.storage import replace_source_documents
 
 
@@ -26,14 +26,24 @@ class DocumentPayloadTests(unittest.TestCase):
             },
             "C:\\docs\\report.pdf",
             "ingest-1",
+            document_id="managed-document",
         )
 
         self.assertEqual(len(payloads), 2)
         self.assertEqual(payloads[0]["metadata"]["element_type"], "Title")
+        self.assertEqual(
+            payloads[0]["metadata"]["source_key"],
+            source_key("C:\\docs\\report.pdf"),
+        )
         self.assertEqual(payloads[0]["metadata"]["element_page_number"], 1)
         self.assertEqual(payloads[0]["metadata"]["element_coordinates"], "[1, 2]")
         self.assertEqual(payloads[0]["metadata"]["document_title"], "Quarterly Results")
         self.assertEqual(payloads[0]["metadata"]["document_authors"], '["A", "B"]')
+        self.assertEqual(payloads[0]["metadata"]["document_id"], "managed-document")
+        self.assertEqual(
+            payloads[0]["metadata"]["document_key"],
+            document_key("managed-document"),
+        )
         self.assertEqual(payloads[1]["metadata"]["source_path"], "C:\\docs\\report.pdf")
         self.assertNotIn("Full document text", [payload["text"] for payload in payloads])
 
@@ -53,57 +63,72 @@ class RagSettingsTests(unittest.TestCase):
     @patch.dict(
         "os.environ",
         {
-            "CHROMA_PERSIST_DIR": "C:\\rag-data",
+            "POSTGRESQL_DB": "postgresql://user:password@localhost:5432/testdb",
             "LLAMAINDEX_EMBED_MODEL": "local-model",
-            "CHROMA_COLLECTION_NAME": "test-documents",
+            "LLAMAINDEX_EMBED_DIM": "768",
+            "PGVECTOR_TABLE_NAME": "test_documents",
         },
         clear=True,
     )
     def test_reads_index_configuration_from_environment(self) -> None:
         settings = RagSettings.from_env()
 
-        self.assertEqual(str(settings.persist_dir), "C:\\rag-data")
+        self.assertEqual(
+            settings.database_url,
+            "postgresql+psycopg://user:password@localhost:5432/testdb",
+        )
         self.assertEqual(settings.embedding_model, "local-model")
-        self.assertEqual(settings.collection_name, "test-documents")
+        self.assertEqual(settings.embedding_dimension, 768)
+        self.assertEqual(settings.table_name, "test_documents")
+        self.assertIsNone(settings.groq_api_key)
+        self.assertEqual(settings.groq_model, "openai/gpt-oss-120b")
+        self.assertEqual(settings.rag_max_context_chars, 12000)
 
 
-class _MemoryCollection:
+class _MemoryVectorStore:
     def __init__(self) -> None:
         self.records = {}
 
-    def get(self, where, include=None):
-        matching = {
-            item_id: metadata
-            for item_id, metadata in self.records.items()
-            if all(metadata.get(key) == value for key, value in where.items())
-        }
-        result = {"ids": list(matching)}
-        if include and "metadatas" in include:
-            result["metadatas"] = list(matching.values())
-        return result
-
-    def delete(self, ids):
-        for item_id in ids:
+    def delete_nodes(self, filters):
+        matching = []
+        for item_id, metadata in self.records.items():
+            matches = True
+            for item_filter in filters.filters:
+                actual = metadata.get(item_filter.key)
+                expected = item_filter.value
+                if item_filter.operator.name == "NE":
+                    matches = matches and actual != expected
+                else:
+                    matches = matches and actual == expected
+            if matches:
+                matching.append(item_id)
+        for item_id in matching:
             self.records.pop(item_id, None)
 
 
 class _MemoryIndex:
-    def __init__(self, collection, fail=False) -> None:
-        self.collection = collection
+    def __init__(self, vector_store, fail=False) -> None:
+        self.vector_store = vector_store
         self.fail = fail
 
     def insert(self, document):
-        self.collection.records[document.id_] = document.metadata
+        self.vector_store.records[document.id_] = document.metadata
         if self.fail:
             raise RuntimeError("insert failed")
 
 
 class ReplaceSourceDocumentsTests(unittest.TestCase):
     def test_replaces_only_the_previous_version_of_the_same_source(self) -> None:
-        collection = _MemoryCollection()
-        collection.records = {
-            "old": {"source_path": "report.pdf", "ingestion_id": "old-version"},
-            "other": {"source_path": "other.pdf", "ingestion_id": "other-version"},
+        vector_store = _MemoryVectorStore()
+        vector_store.records = {
+            "old": {
+                "source_key": source_key("report.pdf"),
+                "ingestion_id": "old-version",
+            },
+            "other": {
+                "source_key": source_key("other.pdf"),
+                "ingestion_id": "other-version",
+            },
         }
         document = SimpleNamespace(
             id_="new",
@@ -111,19 +136,22 @@ class ReplaceSourceDocumentsTests(unittest.TestCase):
         )
 
         replace_source_documents(
-            _MemoryIndex(collection),
-            collection,
+            _MemoryIndex(vector_store),
+            vector_store,
             [document],
             "report.pdf",
             "new-version",
         )
 
-        self.assertEqual(set(collection.records), {"new", "other"})
+        self.assertEqual(set(vector_store.records), {"new", "other"})
 
     def test_removes_partial_insert_if_ingestion_fails(self) -> None:
-        collection = _MemoryCollection()
-        collection.records = {
-            "old": {"source_path": "report.pdf", "ingestion_id": "old-version"}
+        vector_store = _MemoryVectorStore()
+        vector_store.records = {
+            "old": {
+                "source_key": source_key("report.pdf"),
+                "ingestion_id": "old-version",
+            }
         }
         document = SimpleNamespace(
             id_="partial",
@@ -132,14 +160,14 @@ class ReplaceSourceDocumentsTests(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "insert failed"):
             replace_source_documents(
-                _MemoryIndex(collection, fail=True),
-                collection,
+                _MemoryIndex(vector_store, fail=True),
+                vector_store,
                 [document],
                 "report.pdf",
                 "new-version",
             )
 
-        self.assertEqual(set(collection.records), {"old"})
+        self.assertEqual(set(vector_store.records), {"old"})
 
 
 if __name__ == "__main__":
