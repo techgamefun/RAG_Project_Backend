@@ -43,7 +43,12 @@ python -m app.rag_cli query "What are the main findings?"
 
 The index stores Unstructured elements as separate LlamaIndex documents, preserving element types and extraction metadata for retrieval. If no typed elements are returned, it indexes the extracted document text instead. Re-ingesting a file replaces its previous chunks. Answers are synthesized by Groq from retrieved source chunks and include the chunks and metadata.
 Set `GROQ_API_KEY` to enable synthesis; `GROQ_MODEL` defaults to `openai/gpt-oss-120b`,
-and `RAG_MAX_CONTEXT_CHARS` defaults to `12000`.
+and `RAG_MAX_CONTEXT_CHARS` defaults to `12000`. To enable optional web research, set
+`TAVILY_API_KEY`. When configured, Groq can request Tavily searches if the documents
+do not answer a question or it needs current information. Web results are returned
+and saved with the conversation as clickable cited sources. Without this key, chat
+continues to use document context only. With Tavily configured, questions can also
+be answered from the web when no indexed document passages are available.
 
 Set `POSTGRESQL_DB` to the PostgreSQL connection URL, `PGVECTOR_TABLE_NAME` to change the vector table name, and `LLAMAINDEX_EMBED_MODEL` to choose another Hugging Face embedding model. The default model produces 384-dimensional embeddings; if you change the model, set `LLAMAINDEX_EMBED_DIM` to its output dimension. The database must have the `vector` extension available and the configured user must be able to create the index table. This setup generates embeddings locally and does not send document content to an external embedding API.
 
@@ -64,13 +69,24 @@ Interactive API documentation is available at `http://127.0.0.1:8000/docs`.
 | `POST` | `/documents` | Upload and index a multipart field named `file` |
 | `GET` | `/documents` | List managed documents (`limit` and `offset` supported) |
 | `GET` | `/documents/{id}` | Get a document's status and metadata |
+| `PATCH` | `/documents/{id}` | Rename a document without changing its content or file extension |
+| `GET` | `/documents/{id}/content` | View a ready PDF, image, or plain-text original; unsupported types download as attachments |
+| `GET` | `/documents/{id}/text-preview` | Get a bounded plain-text preview (`text` and `truncated`) |
 | `POST` | `/documents/{id}/retry` | Retry indexing a failed document from its stored file |
 | `DELETE` | `/documents/{id}` | Remove its indexed chunks, stored file, and registry record |
-| `POST` | `/chat` | Ask a question against indexed documents and receive an answer with source chunks |
+| `POST` | `/chat` | Ask a question against indexed documents, with optional web research and cited sources; optionally continue a conversation |
+| `GET` | `/conversations` | List saved conversations (`limit` and `offset` supported) |
+| `GET` | `/conversations/{id}` | Load a saved conversation and its messages |
+| `PATCH` | `/conversations/{id}` | Rename a saved conversation |
+| `DELETE` | `/conversations/{id}` | Delete a saved conversation and all its messages |
 
-Send `{"question":"What are the main findings?","similarity_top_k":5}` to `/chat`.
-The response includes `answer`, `synthesized_answer`, and `sources`; an empty index
-returns `409 Conflict`.
+Send `{"question":"What are the main findings?","similarity_top_k":5}` to `/chat`
+to start a conversation. The response includes its `conversation_id`; send that ID
+with later requests to continue the same chat. Conversation messages and answer
+sources are saved in the configured PostgreSQL database, or in
+`DOCUMENT_DATA_DIR/conversations.sqlite3` when PostgreSQL is not configured.
+Recent turns are supplied to answer synthesis and prior questions are included
+when retrieving relevant document passages. An empty index returns `409 Conflict`.
 
 For example:
 
@@ -81,6 +97,8 @@ curl.exe -F "file=@path\to\document.pdf" http://127.0.0.1:8000/documents
 The document registry and pgvector index use the PostgreSQL database configured by `POSTGRESQL_DB`, for example `postgresql://USER:PASSWORD@HOST:5432/DATABASE`; URL-encode special characters in the username or password. The registry uses local SQLite only when the variable is unset, but RAG indexing requires PostgreSQL. PostgreSQL uses the `psycopg` driver. Existing SQLite registries are migrated in place when SQLite remains selected; switching to PostgreSQL does not automatically copy existing registry rows.
 
 Uploads use Backblaze B2 when `B2_S3_ENDPOINT` is configured, or when `DOCUMENT_STORAGE_BACKEND=b2` is set. Configure `B2_KEY_ID`, `B2_APP_KEY`, `B2_REGION`, and `B2_BUCKET_NAME` as well; the bucket must already exist. Set `DOCUMENT_STORAGE_BACKEND=local` to force local file storage instead. The backend persists the selected storage backend and key per document so deletion targets the right store. Staging files are temporary; indexed vectors are stored in the configured PostgreSQL database.
+
+The document content endpoint only serves ready documents. PDFs and common raster images can be viewed inline; other file types are sent as downloads. Set `?download=true` to download a supported preview type as well. The text-preview endpoint returns at most 128 KiB so large text files do not need to be loaded into browser memory in full. Temporary preview copies are removed after the response is sent.
 
 `DOCUMENT_DATA_DIR` changes the registry and staging data directory. When PostgreSQL and Backblaze B2 are configured, staging defaults to the operating-system temporary directory instead of `Backend/data`; `DOCUMENT_MAX_UPLOAD_MB` sets the upload size limit (default: 50 MB). Uploaded objects receive generated names, while their original basenames are retained in PostgreSQL. Failed processing is reported with the document ID and leaves a `failed` record that can be retried from its stored file or deleted. The API has no authentication; keep it bound to localhost unless access control is added.
 

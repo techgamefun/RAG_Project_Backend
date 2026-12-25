@@ -227,6 +227,24 @@ class DocumentRegistry:
                 {"id": document_id},
             )
 
+    def rename(self, document_id: str, filename: str) -> bool:
+        with self.engine.begin() as connection:
+            result = connection.execute(
+                text(
+                    """
+                    UPDATE documents
+                    SET filename = :filename, updated_at = :updated_at
+                    WHERE id = :id AND status != 'deleting'
+                    """
+                ),
+                {
+                    "id": document_id,
+                    "filename": filename,
+                    "updated_at": self._now(),
+                },
+            )
+        return result.rowcount == 1
+
     def _update(
         self, document_id: str, query: str, values: Mapping[str, Any]
     ) -> None:

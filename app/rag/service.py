@@ -5,7 +5,7 @@ from typing import Any
 from app.extraction import extract_document
 from app.rag.config import RagSettings
 from app.rag.documents import build_document_payloads, document_key, to_llama_documents
-from app.rag.llm import synthesize_answer
+from app.rag.llm import synthesize_answer_with_sources
 from app.rag.storage import get_storage, load_index, replace_source_documents
 
 
@@ -63,6 +63,7 @@ def query_index(
     question: str,
     similarity_top_k: int = 5,
     settings: RagSettings | None = None,
+    conversation_history: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     normalized_question = question.strip()
     if not normalized_question:
@@ -71,10 +72,17 @@ def query_index(
         raise ValueError("similarity_top_k must be at least 1.")
 
     active_settings = settings or RagSettings.from_env()
+    history = conversation_history or []
+    previous_questions = [
+        item["content"]
+        for item in history
+        if item.get("role") == "user" and isinstance(item.get("content"), str)
+    ][-4:]
+    retrieval_query = "\n".join([*previous_questions, normalized_question])
     source_nodes = load_index(active_settings).as_retriever(
         similarity_top_k=similarity_top_k
-    ).retrieve(normalized_question)
-    if not source_nodes:
+    ).retrieve(retrieval_query)
+    if not source_nodes and not active_settings.tavily_api_key:
         raise EmptyIndexError("The index is empty. Ingest a document before querying.")
     sources = [
         {
@@ -84,9 +92,13 @@ def query_index(
         }
         for source_node in source_nodes
     ]
-    synthesized_answer = synthesize_answer(
-        normalized_question, sources, active_settings
+    synthesized_answer, web_sources = synthesize_answer_with_sources(
+        normalized_question,
+        sources,
+        active_settings,
+        conversation_history=history,
     )
+    sources.extend(web_sources)
     return {
         "answer": synthesized_answer,
         "sources": sources,

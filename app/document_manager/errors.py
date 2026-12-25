@@ -14,6 +14,18 @@ class DocumentNotFound(DocumentManagerError):
     pass
 
 
+class InvalidDocumentName(DocumentManagerError):
+    pass
+
+
+class DocumentNotReady(DocumentManagerError):
+    pass
+
+
+class DocumentNotRenameable(DocumentManagerError):
+    pass
+
+
 class DocumentNotRetryable(DocumentManagerError):
     pass
 

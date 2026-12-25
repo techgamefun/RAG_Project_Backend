@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 from app.rag import RagSettings
 from app.rag.documents import build_document_payloads, document_key, source_key
+from app.rag.service import EmptyIndexError, query_index
 from app.rag.storage import replace_source_documents
 
 
@@ -82,7 +83,65 @@ class RagSettingsTests(unittest.TestCase):
         self.assertEqual(settings.table_name, "test_documents")
         self.assertIsNone(settings.groq_api_key)
         self.assertEqual(settings.groq_model, "openai/gpt-oss-120b")
+        self.assertIsNone(settings.tavily_api_key)
         self.assertEqual(settings.rag_max_context_chars, 12000)
+
+    @patch.dict(
+        "os.environ",
+        {
+            "POSTGRESQL_DB": "postgresql://user:password@localhost:5432/testdb",
+            "TAVILY_API_KEY": "test-tavily-key",
+        },
+        clear=True,
+    )
+    def test_reads_tavily_api_key_from_environment(self) -> None:
+        settings = RagSettings.from_env()
+
+        self.assertEqual(settings.tavily_api_key, "test-tavily-key")
+        self.assertNotIn("test-tavily-key", repr(settings))
+
+
+class WebOnlyQueryTests(unittest.TestCase):
+    def test_allows_web_search_when_index_has_no_matching_documents(self) -> None:
+        settings = RagSettings(
+            database_url="postgresql+psycopg://user:password@localhost/testdb",
+            groq_api_key="test-groq-key",
+            tavily_api_key="test-tavily-key",
+        )
+        empty_retriever = SimpleNamespace(retrieve=lambda query: [])
+        empty_index = SimpleNamespace(
+            as_retriever=lambda similarity_top_k: empty_retriever
+        )
+        web_source = {
+            "text": "The current status is active.",
+            "score": 0.9,
+            "metadata": {
+                "source_type": "web",
+                "title": "Project status",
+                "url": "https://example.com",
+            },
+        }
+        with patch("app.rag.service.load_index", return_value=empty_index), patch(
+            "app.rag.service.synthesize_answer_with_sources",
+            return_value=("It is active.", [web_source]),
+        ):
+            result = query_index("Latest project status?", settings=settings)
+
+        self.assertEqual(result["answer"], "It is active.")
+        self.assertEqual(result["sources"], [web_source])
+
+    def test_keeps_empty_index_error_when_web_search_is_not_configured(self) -> None:
+        settings = RagSettings(
+            database_url="postgresql+psycopg://user:password@localhost/testdb",
+        )
+        empty_index = SimpleNamespace(
+            as_retriever=lambda similarity_top_k: SimpleNamespace(
+                retrieve=lambda query: []
+            )
+        )
+        with patch("app.rag.service.load_index", return_value=empty_index):
+            with self.assertRaises(EmptyIndexError):
+                query_index("Question?", settings=settings)
 
 
 class _MemoryVectorStore:

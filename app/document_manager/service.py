@@ -1,5 +1,7 @@
 import logging
+import os
 import re
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -8,8 +10,11 @@ from typing import BinaryIO, Callable, Any
 from app.document_manager.errors import (
     DocumentDeletionFailed,
     DocumentNotFound,
+    DocumentNotReady,
+    DocumentNotRenameable,
     DocumentNotRetryable,
     DocumentProcessingFailed,
+    InvalidDocumentName,
     InvalidUpload,
     UploadTooLarge,
 )
@@ -64,6 +69,44 @@ class DocumentManager:
         if record is None:
             raise DocumentNotFound(document_id)
         return record
+
+    def rename_document(self, document_id: str, filename: str) -> DocumentRecord:
+        record = self.get_document(document_id)
+        clean_filename = self._clean_renamed_filename(filename, record.filename)
+        if record.status == "deleting":
+            raise DocumentNotRenameable(document_id)
+        if not self.registry.rename(document_id, clean_filename):
+            current = self.registry.get(document_id)
+            if current is None:
+                raise DocumentNotFound(document_id)
+            raise DocumentNotRenameable(document_id)
+        return self.get_document(document_id)
+
+    def stage_document(self, document_id: str) -> tuple[DocumentRecord, Path]:
+        record = self.get_document(document_id)
+        if record.status != "ready":
+            raise DocumentNotReady(document_id)
+
+        extension = Path(record.filename).suffix.lower()
+        if extension and not _SAFE_EXTENSION.fullmatch(extension):
+            extension = ""
+        self.settings.staging_dir.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix="preview-",
+            suffix=extension,
+            dir=self.settings.staging_dir,
+        )
+        os.close(descriptor)
+        temporary_path = Path(temporary_name)
+        try:
+            self._storage_for(record.storage_backend).download(
+                record.storage_key, temporary_path
+            )
+        except Exception:
+            self._remove_file(temporary_path)
+            logger.exception("Could not stage document %s for preview", document_id)
+            raise
+        return record, temporary_path
 
     def upload_document(
         self, filename: str | None, content_type: str | None, stream: BinaryIO
@@ -219,6 +262,21 @@ class DocumentManager:
         clean_filename = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
         if clean_filename in {"", ".", ".."}:
             raise InvalidUpload("A valid filename is required.")
+        return clean_filename
+
+    @staticmethod
+    def _clean_renamed_filename(filename: str, current_filename: str) -> str:
+        clean_filename = filename.strip()
+        if (
+            not clean_filename
+            or clean_filename in {".", ".."}
+            or "/" in clean_filename
+            or "\\" in clean_filename
+            or len(clean_filename) > 255
+        ):
+            raise InvalidDocumentName("A valid filename of at most 255 characters is required.")
+        if Path(clean_filename).suffix.lower() != Path(current_filename).suffix.lower():
+            raise InvalidDocumentName("The document file extension cannot be changed.")
         return clean_filename
 
     @staticmethod

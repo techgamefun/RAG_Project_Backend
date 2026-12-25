@@ -57,10 +57,50 @@ class DocumentApiTests(unittest.TestCase):
         fetched = self.client.get(f"/documents/{document['id']}")
         self.assertEqual(fetched.status_code, 200)
 
+        renamed = self.client.patch(
+            f"/documents/{document['id']}",
+            json={"filename": "renamed.pdf"},
+        )
+        self.assertEqual(renamed.status_code, 200)
+        self.assertEqual(renamed.json()["filename"], "renamed.pdf")
+        self.assertEqual(
+            self.client.patch(
+                f"/documents/{document['id']}",
+                json={"filename": "renamed.txt"},
+            ).status_code,
+            400,
+        )
+
+        preview = self.client.get(f"/documents/{document['id']}/content")
+        self.assertEqual(preview.status_code, 200)
+        self.assertEqual(preview.content, b"sample content")
+        self.assertEqual(preview.headers["content-type"], "application/pdf")
+        self.assertTrue(preview.headers["content-disposition"].startswith("inline;"))
+        self.assertIn(
+            "filename*=UTF-8''renamed.pdf",
+            preview.headers["content-disposition"],
+        )
+
+        download = self.client.get(
+            f"/documents/{document['id']}/content?download=true"
+        )
+        self.assertEqual(download.status_code, 200)
+        self.assertTrue(
+            download.headers["content-disposition"].startswith("attachment;")
+        )
+        self.assertEqual(
+            list(self.manager.settings.staging_dir.glob("preview-*")),
+            [],
+        )
+
         deleted = self.client.delete(f"/documents/{document['id']}")
         self.assertEqual(deleted.status_code, 200)
         self.assertEqual(deleted.json(), {"id": document["id"], "deleted": True})
         self.assertEqual(self.client.get(f"/documents/{document['id']}").status_code, 404)
+        self.assertEqual(
+            self.client.get(f"/documents/{document['id']}/content").status_code,
+            404,
+        )
 
     def test_upload_validation_and_missing_document(self) -> None:
         self.assertEqual(
@@ -71,6 +111,53 @@ class DocumentApiTests(unittest.TestCase):
             400,
         )
         self.assertEqual(self.client.get("/documents/not-found").status_code, 404)
+
+    def test_unsupported_content_type_is_downloaded_not_rendered_inline(self) -> None:
+        self.manager._ingest = lambda path, document_id, source_path: {
+            "content_type": "text/html",
+            "documents_indexed": 1,
+        }
+        uploaded = self.client.post(
+            "/documents",
+            files={"file": ("sample.html", b"<script>alert(1)</script>", "text/html")},
+        )
+        document_id = uploaded.json()["id"]
+
+        response = self.client.get(f"/documents/{document_id}/content")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["content-type"], "application/octet-stream")
+        self.assertTrue(
+            response.headers["content-disposition"].startswith("attachment;")
+        )
+        self.assertEqual(response.headers["x-content-type-options"], "nosniff")
+        self.assertEqual(
+            self.client.get(f"/documents/{document_id}/text-preview").status_code,
+            415,
+        )
+
+    def test_text_preview_is_bounded_and_cleans_up_temporary_files(self) -> None:
+        self.manager._ingest = lambda path, document_id, source_path: {
+            "content_type": "text/plain",
+            "documents_indexed": 1,
+        }
+        content = b"x" * (128 * 1024 + 10)
+        uploaded = self.client.post(
+            "/documents",
+            files={"file": ("notes.txt", content, "text/plain")},
+        )
+
+        response = self.client.get(
+            f"/documents/{uploaded.json()['id']}/text-preview"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.json()["text"]), 128 * 1024)
+        self.assertTrue(response.json()["truncated"])
+        self.assertEqual(
+            list(self.manager.settings.staging_dir.glob("preview-*")),
+            [],
+        )
 
     def test_processing_failure_returns_manageable_document_id(self) -> None:
         def fail_ingestion(path, document_id, source_path):
@@ -87,6 +174,10 @@ class DocumentApiTests(unittest.TestCase):
         record = self.client.get(f"/documents/{document_id}")
         self.assertEqual(record.status_code, 200)
         self.assertEqual(record.json()["status"], "failed")
+        self.assertEqual(
+            self.client.get(f"/documents/{document_id}/content").status_code,
+            409,
+        )
 
         failed_retry = self.client.post(f"/documents/{document_id}/retry")
         self.assertEqual(failed_retry.status_code, 422)
@@ -130,6 +221,7 @@ class DocumentApiTests(unittest.TestCase):
         )
 
         self.assertEqual(response.status_code, 200)
+        conversation_id = response.json()["conversation_id"]
         self.assertEqual(
             response.json()["synthesized_answer"],
             "The project launched in June.",
@@ -141,7 +233,89 @@ class DocumentApiTests(unittest.TestCase):
         query_index.assert_called_once_with(
             "When did the project launch?",
             similarity_top_k=5,
+            conversation_history=[],
         )
+
+        saved = self.client.get(f"/conversations/{conversation_id}")
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(saved.json()["title"], "When did the project launch?")
+        self.assertEqual(
+            [message["role"] for message in saved.json()["messages"]],
+            ["user", "assistant"],
+        )
+        self.assertEqual(
+            saved.json()["messages"][1]["sources"][0]["text"],
+            "The project launched in June.",
+        )
+        renamed = self.client.patch(
+            f"/conversations/{conversation_id}",
+            json={"title": "Project launch"},
+        )
+        self.assertEqual(renamed.status_code, 200)
+        self.assertEqual(renamed.json()["title"], "Project launch")
+        self.assertEqual(
+            self.client.patch(
+                f"/conversations/{conversation_id}",
+                json={"title": "   "},
+            ).status_code,
+            422,
+        )
+        self.assertEqual(
+            self.client.patch(
+                "/conversations/missing",
+                json={"title": "Missing"},
+            ).status_code,
+            404,
+        )
+
+        follow_up = self.client.post(
+            "/chat",
+            json={
+                "question": "What about the budget?",
+                "conversation_id": conversation_id,
+            },
+        )
+        self.assertEqual(follow_up.status_code, 200)
+        self.assertEqual(
+            [item["content"] for item in query_index.call_args.kwargs["conversation_history"]],
+            [
+                "When did the project launch?",
+                "The project launched in June.",
+            ],
+        )
+        self.assertEqual(
+            self.client.get("/conversations").json()["items"][0]["id"],
+            conversation_id,
+        )
+        self.assertEqual(
+            self.client.get(f"/conversations/{conversation_id}").json()["title"],
+            "Project launch",
+        )
+
+        deleted = self.client.delete(f"/conversations/{conversation_id}")
+        self.assertEqual(
+            deleted.json(),
+            {"id": conversation_id, "deleted": True},
+        )
+        self.assertEqual(self.client.get("/conversations").json()["items"], [])
+        self.assertEqual(
+            self.client.get(f"/conversations/{conversation_id}").status_code,
+            404,
+        )
+
+    @patch("app.api.chat.query_index")
+    def test_chat_rejects_an_unknown_conversation(self, query_index) -> None:
+        response = self.client.post(
+            "/chat",
+            json={"question": "Continue", "conversation_id": "missing"},
+        )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(
+            self.client.delete("/conversations/missing").status_code,
+            404,
+        )
+        query_index.assert_not_called()
 
     def test_chat_endpoint_rejects_blank_questions(self) -> None:
         response = self.client.post("/chat", json={"question": "   "})

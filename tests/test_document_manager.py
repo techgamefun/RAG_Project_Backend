@@ -8,6 +8,7 @@ from unittest.mock import patch
 from app.document_manager.errors import (
     DocumentNotRetryable,
     DocumentProcessingFailed,
+    InvalidDocumentName,
     InvalidUpload,
     UploadTooLarge,
 )
@@ -118,6 +119,28 @@ class DocumentManagerTests(unittest.TestCase):
 
         with self.assertRaises(DocumentNotRetryable):
             self.manager.retry_document(record.id)
+
+    def test_renames_document_without_changing_stored_content(self) -> None:
+        record = self.manager.upload_document(
+            "report.pdf", "application/pdf", io.BytesIO(b"document bytes")
+        )
+
+        renamed = self.manager.rename_document(record.id, "renamed.pdf")
+
+        self.assertEqual(renamed.filename, "renamed.pdf")
+        self.assertEqual(renamed.storage_key, record.storage_key)
+        self.assertTrue(Path(record.storage_key).exists())
+        self.assertEqual(self.manager.get_document(record.id).filename, "renamed.pdf")
+
+    def test_rejects_unsafe_or_different_extension_when_renaming(self) -> None:
+        record = self.manager.upload_document(
+            "report.pdf", "application/pdf", io.BytesIO(b"document bytes")
+        )
+
+        for invalid_name in ("", "../renamed.pdf", "renamed.txt"):
+            with self.subTest(filename=invalid_name):
+                with self.assertRaises(InvalidDocumentName):
+                    self.manager.rename_document(record.id, invalid_name)
 
     def test_failed_retry_remains_failed_and_can_be_retried_again(self) -> None:
         def fail_ingestion(path, document_id, source_path):

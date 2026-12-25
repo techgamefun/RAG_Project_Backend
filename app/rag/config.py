@@ -21,6 +21,7 @@ class RagSettings:
     table_name: str = _DEFAULT_TABLE_NAME
     groq_api_key: str | None = field(default=None, repr=False)
     groq_model: str = _DEFAULT_GROQ_MODEL
+    tavily_api_key: str | None = field(default=None, repr=False)
     rag_max_context_chars: int = _DEFAULT_RAG_MAX_CONTEXT_CHARS
 
     @classmethod
@@ -80,5 +81,6 @@ class RagSettings:
             table_name=table_name,
             groq_api_key=os.getenv("GROQ_API_KEY") or None,
             groq_model=os.getenv("GROQ_MODEL", _DEFAULT_GROQ_MODEL),
+            tavily_api_key=os.getenv("TAVILY_API_KEY") or None,
             rag_max_context_chars=rag_max_context_chars,
         )
